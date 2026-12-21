@@ -143,6 +143,8 @@ run_case() {
     fi
 
     if [[ "$FC_BM_MODE" == "agent-test" ]]; then
+        fc_scaffold_worktree "$broken_dir"
+        fc_scaffold_worktree "$fixed_dir"
         if [[ ! -f "$FC_BM_AGENT_DIR/test.txt" ]]; then
             echo "agent test directory must contain test.txt with labeled commands" >&2
             exit 2

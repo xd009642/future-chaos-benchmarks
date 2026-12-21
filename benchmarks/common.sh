@@ -14,7 +14,12 @@
 # The caller may also set FC_BM_KEEP_WORKTREES and FC_BM_TIMEOUT_SECONDS.
 set -euo pipefail
 
-FC_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FC_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../future-chaos" && pwd)"
+if [[ ! -f "$FC_ROOT/Cargo.toml" ]]; then
+    echo "Could not locate future-chaos crate at $FC_ROOT" >&2
+    echo "Please clone future-chaos as a sibling of this repo." >&2
+    exit 2
+fi
 export GIT_CONFIG_SYSTEM=/dev/null
 export GIT_CONFIG_GLOBAL=/dev/null
 
@@ -45,9 +50,13 @@ fc_setup_worktree() {
     local dir="$FC_BM_REPRO_ROOT/$name"
     git -C "$FC_BM_REPO_DIR" worktree prune >/dev/null 2>&1 || true
     mkdir -p "$FC_BM_REPRO_ROOT"
-    if [[ ! -d "$dir" ]]; then
-        git -C "$FC_BM_REPO_DIR" worktree add --detach "$dir" "$rev" >/dev/null
+    if [[ -d "$dir" ]]; then
+        # Recycle an existing worktree: remove the old checkout and create a
+        # fresh one at the requested revision so stale patches or test files
+        # from earlier runs cannot contaminate the results.
+        git -C "$FC_BM_REPO_DIR" worktree remove --force "$dir" >/dev/null 2>&1 || true
     fi
+    git -C "$FC_BM_REPO_DIR" worktree add --detach "$dir" "$rev" >/dev/null
     echo "$dir"
 }
 
@@ -92,14 +101,6 @@ fc_run_cell() {
     echo "$failures"
 }
 
-fc_read_test_commands() {
-    local file="$1"
-    if [[ ! -f "$file" ]]; then
-        echo "missing test command file: $file" >&2
-        return 1
-    fi
-    sed -n 's/^broken: *//p' "$file"
-}
 
 fc_run_test_file() {
     local test_file="$1"
@@ -122,12 +123,12 @@ fc_run_test_file() {
 }
 
 fc_cleanup() {
-    if [[ "$FC_BM_KEEP_WORKTREES" != true && -d "$FC_BM_REPRO_ROOT" ]]; then
+    if [[ "$FC_BM_KEEP_WORKTREES" != true ]]; then
         for dir in "$FC_BM_REPRO_ROOT"/{broken,fixed}; do
             if [[ -d "$dir" ]]; then
-                git -C "$dir" checkout -- . 2>/dev/null || true
-                git -C "$dir" clean -fd 2>/dev/null || true
+                git -C "$FC_BM_REPO_DIR" worktree remove --force "$dir" >/dev/null 2>&1 || true
             fi
         done
+        rmdir "$FC_BM_REPRO_ROOT" 2>/dev/null || true
     fi
 }

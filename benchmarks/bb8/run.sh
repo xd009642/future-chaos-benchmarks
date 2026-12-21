@@ -54,6 +54,8 @@ case "$FC_BM_MODE" in
         fc_run_test_file "$FC_BM_ANSWER_DIR/test.txt"
         ;;
     agent-test)
+        fc_scaffold_worktree "$FC_BM_REPRO_ROOT/broken"
+        fc_scaffold_worktree "$FC_BM_REPRO_ROOT/fixed"
         if [[ ! -f "$FC_BM_AGENT_DIR/test.txt" ]]; then
             echo "agent test directory must contain test.txt with broken:/fixed: commands" >&2
             exit 2

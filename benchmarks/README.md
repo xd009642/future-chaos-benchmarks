@@ -7,8 +7,9 @@ a fixed revision, plus a runner that can operate in three modes:
 - `--scaffold` sets up the broken and fixed worktrees and wires `future-chaos`
   as a dependency. The agent then adds the instrumentation and the oracle test.
 - `--validate` applies the evaluator answer patches and runs the known tests.
-- `--agent-test DIR` applies the agent's patches (`broken.patch`, optional
-  `fixed.patch`) and runs the commands in the agent's `test.txt`.
+- `--agent-test DIR` scaffolds the broken and fixed worktrees and then
+  applies the agent's patches (`broken.patch`, optional `fixed.patch`) and
+  runs the commands in the agent's `test.txt`.
 
 The `_answer-corpus/` directory holds evaluator-only details (broken/fixed
 revisions, policies, and the answer patches under `answer/`). Agents using the
