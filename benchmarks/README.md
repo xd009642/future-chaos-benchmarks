@@ -29,7 +29,9 @@ skill should not read it.
 
 ## Results
 
-See `RESULTS.md` for the latest measured output of each runner.
+See `RESULTS.md` for the latest measured output of each runner and
+`CORPUS.md` for a human-readable summary of every bug, the benchmark test,
+and the upstream regression test (if any).
 
 ## Adding a new benchmark
 
