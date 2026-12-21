@@ -71,6 +71,26 @@ Key take-aways:
 |---|---|---|---|
 | dropping an upgrade future hangs `write()` | `0b71083` | `90b1a30` | broken **2/2**, fixed **0/2** |
 
+## Agent benchmark run
+
+A Codex agent was given the scaffolded tower broken revision with no access to
+`benchmarks/_answer-corpus/` or the `fixed` worktree. It produced a patch that
+adds the `replaced_pending_service_cannot_report_error` test, wrapping
+`poll_pending` with `ExtraYields` under the `future-chaos` feature. Evaluated
+with:
+
+```sh
+./benchmarks/tower/run.sh --agent-test /tmp/codex-tower-answer --runs 5
+```
+
+| Revision | Result |
+|---|---|
+| broken `22b6fc7` | **5/5 failed** |
+| fixed `edd922d` | **0/5 failed** |
+
+The agent found a valid robustness regression even though its test is
+different from the reference answer (`cancelation_observed`).
+
 ## Patterns observed
 
 - **Deterministic cancellation leaks dominate.** The bb8 and async-channel
