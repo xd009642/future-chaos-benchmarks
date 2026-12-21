@@ -1,0 +1,2 @@
+broken: cargo test -p bb8 --test test -- --exact test_broken_connections_dont_starve_pool_chaos
+fixed: cargo test -p bb8 --test test -- --exact test_broken_connections_dont_starve_pool

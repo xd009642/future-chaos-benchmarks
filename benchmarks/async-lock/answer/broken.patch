@@ -1,0 +1,33 @@
+diff --git a/tests/rwlock.rs b/tests/rwlock.rs
+index 8e48785..7d79a8f 100644
+--- a/tests/rwlock.rs
++++ b/tests/rwlock.rs
+@@ -282,3 +282,28 @@ fn yields_when_contended() {
+ fn _covariance_test<'g>(guard: RwLockReadGuard<'g, &'static ()>) {
+     let _: RwLockReadGuard<'g, &'g ()> = guard;
+ }
++
++use std::sync::atomic::AtomicBool;
++use std::time::Duration;
++
++#[test]
++fn upgrade_drop_does_not_deadlock() {
++    let done = std::sync::Arc::new(AtomicBool::new(false));
++    let done2 = done.clone();
++
++    std::thread::spawn(move || {
++        future::block_on(async {
++            let rw = RwLock::new(());
++            let upgradable_read = rw.upgradable_read().await;
++            drop(RwLockUpgradableReadGuard::upgrade(upgradable_read));
++            let _write = rw.write().await;
++            done2.store(true, std::sync::atomic::Ordering::SeqCst);
++        });
++    });
++
++    std::thread::sleep(Duration::from_millis(500));
++    assert!(
++        done.load(std::sync::atomic::Ordering::SeqCst),
++        "write lock hung after upgrade was dropped"
++    );
++}

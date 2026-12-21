@@ -1,0 +1,2 @@
+broken: cargo test -q -p distributed-lock-client --features dsql --test dsql_connect_stall
+fixed: cargo test -q -p distributed-lock-client --features dsql --test dsql_connect_stall

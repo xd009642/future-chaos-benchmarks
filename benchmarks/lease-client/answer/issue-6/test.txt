@@ -1,0 +1,2 @@
+broken-no-chaos: cargo test -q -p distributed-lock-client --test chaos_unknown_wait
+broken-chaos: cargo test -q -p distributed-lock-client --features future-chaos --test chaos_unknown_wait

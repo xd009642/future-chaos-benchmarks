@@ -1,0 +1,139 @@
+diff --git a/crates/lock-client/Cargo.toml b/crates/lock-client/Cargo.toml
+index 9770fd2..75ccca2 100644
+--- a/crates/lock-client/Cargo.toml
++++ b/crates/lock-client/Cargo.toml
+@@ -16,6 +16,8 @@ features = ["dynamodb", "dsql"]
+ 
+ [features]
+ default = []
++# Enables the future-chaos instrumentation of the chaos tests.
++future-chaos = ["dep:future-chaos"]
+ dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb"]
+ dsql = [
+   "dep:aws-config",
+@@ -37,6 +39,7 @@ dsql = [
+ lock-core = { package = "distributed-lock-core", version = "=0.1.0", path = "../lock-core" }
+ tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
+ rand = { version = "0.9", features = ["std_rng"] }
++future-chaos = { path = "@FUTURE_CHAOS_DIR@", optional = true }
+ 
+ aws-config = { version = "1.13", optional = true, features = ["behavior-version-latest"] }
+ aws-sdk-dynamodb = { version = "1.140", optional = true }
+diff --git a/crates/lock-client/src/client.rs b/crates/lock-client/src/client.rs
+index 1e62518..c028aee 100644
+--- a/crates/lock-client/src/client.rs
++++ b/crates/lock-client/src/client.rs
+@@ -779,6 +779,7 @@ impl<S: Store> LockClient<S> {
+     ///
+     /// Fails with [`Error::KeyInUse`] if this client already has an
+     /// `acquire` in progress or a live `Lease` for `key`.
++    #[cfg_attr(feature = "future-chaos", future_chaos::chaos(policy = future_chaos::ExtraYields::default()))]
+     pub async fn acquire(&self, key: &str, wait: Duration) -> Result<Option<Lease>, Error> {
+         let claim = {
+             let mut active = self.active.lock().unwrap();
+@@ -796,6 +797,10 @@ impl<S: Store> LockClient<S> {
+             .driver
+             .drive(key, State::Idle, Event::Acquire { deadline }, &|_| {})
+             .await?;
++        // Test-only suspension point: the chaos policy can park the caller
++        // here, after the driver recorded the claim and before the lease is
++        // handed out.
++        let cmd = std::future::ready(cmd).await;
+         match cmd {
+             Command::Acquired { fence } => Ok(Some(Lease::start(
+                 self.driver.clone(),
+diff --git a/crates/lock-client/tests/chaos_dead_lease.rs b/crates/lock-client/tests/chaos_dead_lease.rs
+new file mode 100644
+index 0000000..e51b525
+--- /dev/null
++++ b/crates/lock-client/tests/chaos_dead_lease.rs
+@@ -0,0 +1,89 @@
++//! Recreates the starved-acquire dead-lease bug with future-chaos.
++//!
++//! `LockClient::acquire` is instrumented with
++//! `#[cfg_attr(feature = "future-chaos", future_chaos::chaos(policy =
++//! future_chaos::ExtraYields::default()))]`, and a test-only suspension
++//! point (`std::future::ready(cmd).await`) sits between the driver recording
++//! the claim and the lease being handed to the caller.
++//!
++//! With `--features future-chaos` the `ExtraYields` policy parks the caller
++//! at that suspension point. The test advances Tokio's paused clock past the
++//! lease and then resumes the acquire. On the broken revision the caller
++//! receives `Ok(Some(lease))` with `lease.is_valid()` already false; with
++//! the validity check from lease-client commit 7d867d8 applied it receives
++//! `Ok(None)`.
++//!
++//! Without the feature there is no injected starvation: the acquire
++//! completes on the first poll with a live lease and the test passes.
++
++use std::future::Future;
++use std::pin::Pin;
++use std::task::Poll;
++use std::time::Duration;
++
++use distributed_lock_client::{Config, LockClient, MemStore};
++
++const KEY: &str = "chaos-dead-lease";
++const LEASE: Duration = Duration::from_secs(10);
++const WAIT: Duration = Duration::from_secs(60);
++
++fn cfg() -> Config {
++    Config {
++        lease: LEASE,
++        ..Config::default()
++    }
++}
++
++/// Polls `fut` exactly once and returns the `Poll`.
++async fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
++    std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
++}
++
++#[tokio::test(start_paused = true)]
++async fn starved_acquire_never_returns_a_dead_lease() {
++    let client = LockClient::new(MemStore::new(), cfg())
++        .unwrap()
++        .with_tokio_clock();
++
++    let fut = client.acquire(KEY, WAIT);
++    tokio::pin!(fut);
++
++    // First poll. With chaos enabled this is swallowed by an injected yield
++    // before `drive` starts, so the store has no claim yet.
++    if let Poll::Ready(out) = poll_once(fut.as_mut()).await {
++        // No injected starvation: the acquire ran to completion at once, so
++        // any lease it returned is live and there is nothing to starve.
++        let lease = out.unwrap().expect("uncontended acquire");
++        assert!(lease.is_valid(), "a freshly acquired lease must be valid");
++        return;
++    }
++    assert!(
++        client.store().get(KEY).is_none(),
++        "the first poll must not have reached the store"
++    );
++
++    // Poll until the store names us: `drive` has recorded the claim, and the
++    // future is now suspended at the await just after it. Extra polls may be
++    // swallowed by injected yields.
++    for _ in 0..16 {
++        if client.store().get(KEY).is_some() {
++            break;
++        }
++        assert!(poll_once(fut.as_mut()).await.is_pending());
++    }
++    let record = client.store().get(KEY).expect("claim recorded");
++    assert_eq!(record.record.owner, client.owner());
++
++    // Let the lease run out while the caller is starved, then resume it.
++    tokio::time::advance(LEASE * 2).await;
++    let out = fut.await.unwrap();
++    match out {
++        // Fixed: the starved acquire reports that nothing was acquired.
++        None => {}
++        // Broken: the caller is handed a lease that is already dead.
++        Some(lease) => assert!(
++            lease.is_valid(),
++            "acquire returned a lease that expired while the caller was starved"
++        ),
++    }
++}

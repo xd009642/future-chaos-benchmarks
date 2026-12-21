@@ -1,0 +1,4 @@
+broken-no-chaos: cargo test -q -p distributed-lock-client --test chaos_early_giveup
+broken-chaos: cargo test -q -p distributed-lock-client --features future-chaos --test chaos_early_giveup
+fixed-no-chaos: cargo test -q -p distributed-lock-client --test chaos_early_giveup
+fixed-chaos: cargo test -q -p distributed-lock-client --features future-chaos --test chaos_early_giveup

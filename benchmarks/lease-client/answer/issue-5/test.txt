@@ -1,0 +1,3 @@
+broken-no-chaos: cargo test -q -p distributed-lock-client --test release_hang
+broken-chaos: cargo test -q -p distributed-lock-client --features future-chaos --test release_hang
+fixed: cargo test -q -p distributed-lock-client --test release_hang

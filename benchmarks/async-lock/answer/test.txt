@@ -1,0 +1,2 @@
+broken: cargo test --test rwlock upgrade_drop_does_not_deadlock
+fixed: cargo test --test rwlock upgrade_drop_does_not_deadlock

@@ -1,0 +1,25 @@
+--- a/bb8/tests/test.rs
++++ b/bb8/tests/test.rs
+@@ -1103,3 +1103,22 @@ async fn test_add_checks_broken_connections() {
+     let res = pool.add(conn);
+     assert!(matches!(res, Err(AddError::Broken(_))));
+ }
++
++#[tokio::test]
++async fn test_reuse_on_drop_chaos() {
++    let pool = Pool::builder()
++        .min_idle(0)
++        .max_size(100)
++        .queue_strategy(QueueStrategy::Lifo)
++        .build(OkManager::<FakeConnection>::new())
++        .await
++        .unwrap();
++
++    let conn_0 = pool.get().await.expect("should connect");
++    drop(conn_0);
++
++    let _conn_1 = pool.get().await.expect("should connect");
++    let _conn_2 = pool.get().await.expect("should connect");
++
++    assert_eq!(pool.state().connections, 2);
++}

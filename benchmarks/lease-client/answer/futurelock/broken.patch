@@ -1,0 +1,68 @@
+diff --git a/crates/lock-client/Cargo.toml b/crates/lock-client/Cargo.toml
+index 9770fd2..75ccca2 100644
+--- a/crates/lock-client/Cargo.toml
++++ b/crates/lock-client/Cargo.toml
+@@ -16,6 +16,8 @@ features = ["dynamodb", "dsql"]
+ 
+ [features]
+ default = []
++# Enables the future-chaos instrumentation of the chaos tests.
++future-chaos = ["dep:future-chaos"]
+ dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb"]
+ dsql = [
+   "dep:aws-config",
+@@ -37,6 +39,7 @@ dsql = [
+ lock-core = { package = "distributed-lock-core", version = "=0.1.0", path = "../lock-core" }
+ tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
+ rand = { version = "0.9", features = ["std_rng"] }
++future-chaos = { path = "@FUTURE_CHAOS_DIR@", optional = true }
+ 
+ aws-config = { version = "1.13", optional = true, features = ["behavior-version-latest"] }
+ aws-sdk-dynamodb = { version = "1.140", optional = true }
+diff --git a/crates/lock-client/src/dsql.rs b/crates/lock-client/src/dsql.rs
+index df1ea5e..0fecefb 100644
+--- a/crates/lock-client/src/dsql.rs
++++ b/crates/lock-client/src/dsql.rs
+@@ -384,6 +384,7 @@ impl DsqlStore {
+     /// cancelled, the connect goes on, and the next request waits for the
+     /// same connect instead of starting a new one, so a connect slower than
+     /// `rpc_timeout` still completes and fills the slot.
++    #[cfg_attr(feature = "future-chaos", future_chaos::chaos(policy = future_chaos::ExtraYields::default()))]
+     async fn with_conn<T>(&self, f: impl AsyncFnOnce(&mut Client) -> T) -> Result<T, StoreError> {
+         let mut guard = self.conn.lock().await;
+         if matches!(&*guard, Slot::Ready(c) if c.is_closed()) {
+@@ -900,9 +901,10 @@ mod tests {
+     /// `cas` are bounded by the driver's `rpc_timeout`, but `fenced` is
+     /// called directly by the user and is not. Neither call can finish.
+     ///
+-    /// Remove `ignore` once `fenced` bounds its wait for the connection.
++    /// future-chaos: `with_conn` above is instrumented with `ExtraYields`,
++    /// so the first polls of `first` may be swallowed by injected yields and
++    /// one poll is not enough to leave it holding the connection mutex.
+     #[tokio::test]
+-    #[ignore = "futurelock: fenced waits on the connection mutex with no timeout"]
+     async fn fenced_does_not_futurelock_behind_an_unpolled_fenced() {
+         use std::sync::atomic::AtomicUsize;
+         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+@@ -934,12 +936,15 @@ mod tests {
+         let stuck = tokio::time::timeout(Duration::from_secs(5), async {
+             let first = store.fenced(&guard, &[]);
+             let mut first = std::pin::pin!(first);
+-            // One poll: `first` now holds the connection mutex.
+-            std::future::poll_fn(|cx| {
+-                let _ = std::future::Future::poll(first.as_mut(), cx);
+-                std::task::Poll::Ready(())
+-            })
+-            .await;
++            // Poll `first` until it holds the connection mutex: injected
++            // yields may have swallowed the polls that would have taken it.
++            while store.conn.try_lock().is_ok() {
++                std::future::poll_fn(|cx| {
++                    let _ = std::future::Future::poll(first.as_mut(), cx);
++                    std::task::Poll::Ready(())
++                })
++                .await;
++            }
+             // `first` stays alive and unpolled while we wait for the mutex.
+             store.fenced(&guard, &[]).await
+         })

@@ -1,0 +1,4 @@
+broken-no-chaos: cargo test -q -p distributed-lock-client --features dsql --lib fenced_does_not_futurelock
+broken-chaos: cargo test -q -p distributed-lock-client --features dsql,future-chaos --lib fenced_does_not_futurelock
+fixed-no-chaos: cargo test -q -p distributed-lock-client --features dsql --lib fenced_does_not_futurelock
+fixed-chaos: cargo test -q -p distributed-lock-client --features dsql,future-chaos --lib fenced_does_not_futurelock

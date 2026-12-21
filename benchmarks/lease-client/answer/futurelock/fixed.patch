@@ -1,0 +1,55 @@
+diff --git a/crates/lock-client/Cargo.toml b/crates/lock-client/Cargo.toml
+index 9770fd2..75ccca2 100644
+--- a/crates/lock-client/Cargo.toml
++++ b/crates/lock-client/Cargo.toml
+@@ -16,6 +16,8 @@ features = ["dynamodb", "dsql"]
+ 
+ [features]
+ default = []
++# Enables the future-chaos instrumentation of the chaos tests.
++future-chaos = ["dep:future-chaos"]
+ dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb"]
+ dsql = [
+   "dep:aws-config",
+@@ -37,6 +39,7 @@ dsql = [
+ lock-core = { package = "distributed-lock-core", version = "=0.1.0", path = "../lock-core" }
+ tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
+ rand = { version = "0.9", features = ["std_rng"] }
++future-chaos = { path = "@FUTURE_CHAOS_DIR@", optional = true }
+ 
+ aws-config = { version = "1.13", optional = true, features = ["behavior-version-latest"] }
+ aws-sdk-dynamodb = { version = "1.140", optional = true }
+diff --git a/crates/lock-client/src/dsql.rs b/crates/lock-client/src/dsql.rs
+index 9ff6fce..de9d73b 100644
+--- a/crates/lock-client/src/dsql.rs
++++ b/crates/lock-client/src/dsql.rs
+@@ -391,6 +391,7 @@ impl DsqlStore {
+     /// `wait` bounds the wait for the connection mutex (`None`: unbounded,
+     /// for callers the driver already times out). A request that gives up
+     /// there has sent nothing.
++    #[cfg_attr(feature = "future-chaos", future_chaos::chaos(policy = future_chaos::ExtraYields::default()))]
+     async fn with_conn<T>(
+         &self,
+         wait: Option<Duration>,
+@@ -964,12 +965,15 @@ mod tests {
+         let stuck = tokio::time::timeout(Duration::from_secs(5), async {
+             let first = store.fenced(&guard, &[]);
+             let mut first = std::pin::pin!(first);
+-            // One poll: `first` now holds the connection mutex.
+-            std::future::poll_fn(|cx| {
+-                let _ = std::future::Future::poll(first.as_mut(), cx);
+-                std::task::Poll::Ready(())
+-            })
+-            .await;
++            // Poll `first` until it holds the connection mutex: injected
++            // yields may have swallowed the polls that would have taken it.
++            while store.conn.try_lock().is_ok() {
++                std::future::poll_fn(|cx| {
++                    let _ = std::future::Future::poll(first.as_mut(), cx);
++                    std::task::Poll::Ready(())
++                })
++                .await;
++            }
+             // `first` stays alive and unpolled while we wait for the mutex.
+             store.fenced(&guard, &[]).await
+         })

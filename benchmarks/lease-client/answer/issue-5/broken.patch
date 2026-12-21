@@ -1,0 +1,138 @@
+diff --git a/crates/lock-client/Cargo.toml b/crates/lock-client/Cargo.toml
+index 4809085..75ccca2 100644
+--- a/crates/lock-client/Cargo.toml
++++ b/crates/lock-client/Cargo.toml
+@@ -16,6 +16,8 @@ features = ["dynamodb", "dsql"]
+ 
+ [features]
+ default = []
++# Instruments `acquire` with a future-chaos policy (`ExtraYields`).
++future-chaos = ["dep:future-chaos"]
+ dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb"]
+ dsql = [
+   "dep:aws-config",
+@@ -37,6 +39,7 @@ dsql = [
+ lock-core = { package = "distributed-lock-core", version = "=0.1.0", path = "../lock-core" }
+ tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
+ rand = { version = "0.9", features = ["std_rng"] }
++future-chaos = { path = "@FUTURE_CHAOS_DIR@", optional = true }
+ 
+ aws-config = { version = "1.13", optional = true, features = ["behavior-version-latest"] }
+ aws-sdk-dynamodb = { version = "1.140", optional = true }
+@@ -50,11 +53,6 @@ webpki-roots = { version = "1.0", optional = true }
+ [target.'cfg(target_os = "linux")'.dependencies]
+ rustix = { version = "1", features = ["time"] }
+ 
+-# The Shuttle build (`--cfg shuttle`, scripts/shuttle.sh) only; see src/rt.rs.
+-[target.'cfg(shuttle)'.dependencies]
+-shuttle = "0.9.11"
+-futures = "0.3.34"
+-
+ [dev-dependencies]
+ tokio = { version = "1.54", features = ["full", "test-util"] }
+ proptest = "1.12"
+@@ -62,4 +60,4 @@ serde_json = "1"
+ 
+ [lints.rust]
+ unsafe_code = "forbid"
+-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(distributed_lock_test_hooks)', 'cfg(shuttle)'] }
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(distributed_lock_test_hooks)'] }
+diff --git a/crates/lock-client/src/client.rs b/crates/lock-client/src/client.rs
+index e9869f6..d6069de 100644
+--- a/crates/lock-client/src/client.rs
++++ b/crates/lock-client/src/client.rs
+@@ -1029,6 +1029,7 @@ impl Lease {
+     /// may still name this client; the lock then expires on its own after one
+     /// lease. Either way, nothing may act on the lock after `release`
+     /// returns.
++    #[cfg_attr(feature = "future-chaos", future_chaos::chaos(policy = future_chaos::ExtraYields::default()))]
+     pub async fn release(self) -> Result<(), Error> {
+         let (tx, rx) = oneshot::channel();
+         // await-audit: task: the receiver is the holder task, spawned and always polled; it drops the receiver when it ends, which makes this return Err.
+diff --git a/crates/lock-client/tests/release_hang.rs b/crates/lock-client/tests/release_hang.rs
+new file mode 100644
+index 0000000..3a53dee
+--- /dev/null
++++ b/crates/lock-client/tests/release_hang.rs
+@@ -0,0 +1,81 @@
++//! `Lease::release` returns when the lease is lost just as it is called, on a
++//! multi-thread runtime (issue #5; reproducer from the issue).
++
++use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use distributed_lock_client::*;
++
++/// A store in which another client takes the lock before every heartbeat.
++struct Stolen(MemStore);
++
++impl Store for Stolen {
++    async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
++        self.0.read(key).await
++    }
++
++    async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
++        if expect.is_some() {
++            let mut rival = new;
++            rival.record.owner += 1;
++            rival.record.fence += 1;
++            self.0.cas_now(key, expect, rival);
++        }
++        self.0.cas_now(key, expect, new)
++    }
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn release_returns_when_the_lease_was_just_lost() {
++    let cfg = Config {
++        lease: Duration::from_millis(12),
++        max_pause: Duration::from_millis(1),
++        heartbeat_period: Duration::from_millis(1),
++        rpc_timeout: Duration::from_millis(1),
++        retry_backoff: Duration::from_millis(1),
++        ..Config::default()
++    };
++    let client = Arc::new(LockClient::with_owner(Stolen(MemStore::new()), cfg, 1).unwrap());
++    let returned = Arc::new(AtomicU32::new(0));
++    let start = Instant::now();
++    let mut apps = tokio::task::JoinSet::new();
++    // Iterations per app, overridable for a quicker (but weaker) run.
++    let iters: u32 = std::env::var("RELEASE_HANG_ITERS")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(2_000);
++    for app in 0..16 {
++        let (client, returned) = (client.clone(), returned.clone());
++        apps.spawn(async move {
++            for i in 0..iters {
++                let key = format!("{app}-{i}");
++                let wait = Duration::from_secs(1);
++                let Ok(Some(mut lease)) = client.acquire(&key, wait).await else {
++                    continue;
++                };
++                // The application works until it sees the lease gone, then releases.
++                loop {
++                    tokio::select! {
++                        _ = lease.wait_lost() => break,
++                        _ = tokio::task::yield_now() => {} // the application's work
++                    }
++                }
++                let (n, at) = (returned.load(Relaxed), start.elapsed());
++                let release = tokio::time::timeout(Duration::from_secs(2), lease.release());
++                if release.await.is_err() {
++                    return Some((n, at));
++                }
++                returned.fetch_add(1, Relaxed);
++            }
++            None
++        });
++    }
++    while let Some(app) = apps.join_next().await {
++        assert_eq!(
++            app.unwrap(),
++            None,
++            "a release() was still pending after 2 s (releases returned before it, time of the call)"
++        );
++    }
++}

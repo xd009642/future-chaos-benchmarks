@@ -1,0 +1,2 @@
+broken: cargo test -p bb8 --test test -- --exact test_reuse_on_drop_chaos
+fixed: cargo test -p bb8 --test test -- --exact test_reuse_on_drop

@@ -1,0 +1,4 @@
+broken-no-chaos: cargo test -q -p distributed-lock-client --test chaos_dead_lease
+broken-chaos: cargo test -q -p distributed-lock-client --features future-chaos --test chaos_dead_lease
+fixed-no-chaos: cargo test -q -p distributed-lock-client --test chaos_dead_lease
+fixed-chaos: cargo test -q -p distributed-lock-client --features future-chaos --test chaos_dead_lease

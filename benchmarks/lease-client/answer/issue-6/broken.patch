@@ -1,0 +1,267 @@
+diff --git a/crates/lock-client/Cargo.toml b/crates/lock-client/Cargo.toml
+index 4809085..75ccca2 100644
+--- a/crates/lock-client/Cargo.toml
++++ b/crates/lock-client/Cargo.toml
+@@ -16,6 +16,8 @@ features = ["dynamodb", "dsql"]
+ 
+ [features]
+ default = []
++# Instruments `acquire` with a future-chaos policy (`ExtraYields`).
++future-chaos = ["dep:future-chaos"]
+ dynamodb = ["dep:aws-config", "dep:aws-sdk-dynamodb"]
+ dsql = [
+   "dep:aws-config",
+@@ -37,6 +39,7 @@ dsql = [
+ lock-core = { package = "distributed-lock-core", version = "=0.1.0", path = "../lock-core" }
+ tokio = { version = "1.54", features = ["sync", "time", "rt", "macros"] }
+ rand = { version = "0.9", features = ["std_rng"] }
++future-chaos = { path = "@FUTURE_CHAOS_DIR@", optional = true }
+ 
+ aws-config = { version = "1.13", optional = true, features = ["behavior-version-latest"] }
+ aws-sdk-dynamodb = { version = "1.140", optional = true }
+@@ -50,11 +53,6 @@ webpki-roots = { version = "1.0", optional = true }
+ [target.'cfg(target_os = "linux")'.dependencies]
+ rustix = { version = "1", features = ["time"] }
+ 
+-# The Shuttle build (`--cfg shuttle`, scripts/shuttle.sh) only; see src/rt.rs.
+-[target.'cfg(shuttle)'.dependencies]
+-shuttle = "0.9.11"
+-futures = "0.3.34"
+-
+ [dev-dependencies]
+ tokio = { version = "1.54", features = ["full", "test-util"] }
+ proptest = "1.12"
+@@ -62,4 +60,4 @@ serde_json = "1"
+ 
+ [lints.rust]
+ unsafe_code = "forbid"
+-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(distributed_lock_test_hooks)', 'cfg(shuttle)'] }
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(distributed_lock_test_hooks)'] }
+diff --git a/crates/lock-client/src/client.rs b/crates/lock-client/src/client.rs
+index 8c2ea7b..ccb2b2c 100644
+--- a/crates/lock-client/src/client.rs
++++ b/crates/lock-client/src/client.rs
+@@ -795,6 +795,7 @@ impl<S: Store> LockClient<S> {
+     ///
+     /// Fails with [`Error::KeyInUse`] if this client already has an
+     /// `acquire` in progress or a live `Lease` for `key`.
++    #[cfg_attr(feature = "future-chaos", future_chaos::chaos(policy = future_chaos::ExtraYields::default()))]
+     pub async fn acquire(&self, key: &str, wait: Duration) -> Result<Option<Lease>, Error> {
+         let claim = {
+             let mut active = self.active.lock().unwrap();
+@@ -813,6 +814,10 @@ impl<S: Store> LockClient<S> {
+                 .driver
+                 .drive(key, State::Idle, Event::Acquire { deadline }, &|_| {})
+                 .await?;
++            // Test-only suspension point: the chaos policy can park the
++            // caller here, after the driver recorded the claim and before
++            // the lease is handed out.
++            let cmd = std::future::ready(cmd).await;
+             // The caller may not have polled this future for a while after
+             // the claim was written (it was starved, or the runtime was
+             // stalled), or the core resolved an unknown write only after the
+diff --git a/crates/lock-client/tests/chaos_early_giveup.rs b/crates/lock-client/tests/chaos_early_giveup.rs
+new file mode 100644
+index 0000000..90212df
+--- /dev/null
++++ b/crates/lock-client/tests/chaos_early_giveup.rs
+@@ -0,0 +1,78 @@
++//! Lease-client issue #1: `acquire` gives up long before `wait` runs out
++//! after a slow write resolution.
++//!
++//! Same starvation as the dead-lease recreation (`chaos_dead_lease.rs`): the
++//! `ExtraYields` policy parks the caller after the driver recorded the claim,
++//! and the paused clock advances past the lease. But here `wait` is far
++//! larger than the elapsed starvation, so a correct `acquire` keeps trying
++//! and returns a live lease. Between commits 7d867d8 and 16aea01 it instead
++//! returned `Ok(None)` as soon as the starved lease was seen to be dead —
++//! this test fails there and passes at 16aea01 and later.
++//!
++//! Without the `future-chaos` feature there is no injected starvation and
++//! the acquire completes on the first poll with a live lease.
++
++use std::future::Future;
++use std::pin::Pin;
++use std::task::Poll;
++use std::time::Duration;
++
++use distributed_lock_client::{Config, LockClient, MemStore};
++
++const KEY: &str = "issue-1";
++const LEASE: Duration = Duration::from_secs(10);
++/// Far longer than the starvation below: trying again must still be possible.
++const WAIT: Duration = Duration::from_secs(60);
++
++fn cfg() -> Config {
++    Config {
++        lease: LEASE,
++        ..Config::default()
++    }
++}
++
++/// Polls `fut` exactly once and returns the `Poll`.
++async fn poll_once<F: Future>(mut fut: Pin<&mut F>) -> Poll<F::Output> {
++    std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
++}
++
++#[tokio::test(start_paused = true)]
++async fn starved_acquire_keeps_trying_while_wait_remains() {
++    let client = LockClient::new(MemStore::new(), cfg())
++        .unwrap()
++        .with_tokio_clock();
++
++    let fut = client.acquire(KEY, WAIT);
++    tokio::pin!(fut);
++
++    // First poll. With chaos enabled this is swallowed by an injected yield
++    // before `drive` starts, so the store has no claim yet.
++    if let Poll::Ready(out) = poll_once(fut.as_mut()).await {
++        let lease = out.unwrap().expect("uncontended acquire");
++        assert!(lease.is_valid(), "a freshly acquired lease must be valid");
++        return;
++    }
++
++    // Poll until the store names us: the claim is recorded and the future is
++    // parked at the suspension point just after. Extra polls may be
++    // swallowed by injected yields.
++    for _ in 0..16 {
++        if client.store().get(KEY).is_some() {
++            break;
++        }
++        assert!(poll_once(fut.as_mut()).await.is_pending());
++    }
++    assert_eq!(client.store().get(KEY).unwrap().record.owner, client.owner());
++
++    // Starve the caller past the lease, then resume. `wait` still has 40 s
++    // to run: the acquire must try again, not give up.
++    tokio::time::advance(LEASE * 2).await;
++    let out = fut.await.unwrap();
++    let Some(lease) = out else {
++        panic!(
++            "acquire gave up with 40 s of `wait` remaining after the starved \
++             claim died (lease-client issue #1)"
++        );
++    };
++    assert!(lease.is_valid(), "the retried acquire must yield a live lease");
++}
+diff --git a/crates/lock-client/tests/chaos_unknown_wait.rs b/crates/lock-client/tests/chaos_unknown_wait.rs
+new file mode 100644
+index 0000000..63de2d9
+--- /dev/null
++++ b/crates/lock-client/tests/chaos_unknown_wait.rs
+@@ -0,0 +1,115 @@
++//! Lease-client issue #6 (open): a takeover write answered `Unknown` that
++//! did not land restarts the waiter's timer, so each one adds a full lease
++//! to the takeover.
++//!
++//! The store's `cas` is instrumented with a future-chaos `DelayedFuture`
++//! policy on its first call: the write outlives the client's `rpc_timeout`,
++//! so the driver times it out and reports `CasUnknown` — exactly what an
++//! overloaded store or a lost reply produces. The write never lands and the
++//! record is unchanged, yet the waiter's observation is re-dated to the
++//! resolution time (`lock_core::step`, `State::Resolving` on
++//! `Event::ReadDone` calls `observe(r, None, now)`, discarding the
++//! observation the waiter already waited out; the `State::Waiting` poll
++//! path passes `Some(obs)` to keep it). The waiter therefore waits a second
++//! full lease for a record it had already waited out, and this `acquire` —
++//! with `wait` of 1.5 leases — gives up even though the lock became
++//! acquirable one lease in.
++//!
++//! The client docs promise that taking a lock someone else holds needs a
++//! `wait` of at least one lease. Without the `future-chaos` feature the
++//! store answers at once and this test passes; with it, the test fails while
++//! issue #6 is open.
++
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::Duration;
++
++use distributed_lock_client::{
++    CasOutcome, Config, LockClient, MemStore, Record, Store, StoreError, StoredRecord,
++};
++
++const KEY: &str = "issue-6";
++const LEASE: Duration = Duration::from_secs(10);
++
++fn cfg() -> Config {
++    Config {
++        lease: LEASE,
++        ..Config::default()
++    }
++}
++
++/// The first write is delayed past `rpc_timeout` by the chaos policy; later
++/// writes get an empty policy and are served at once.
++#[cfg(feature = "future-chaos")]
++fn slow_first_write(first: bool) -> future_chaos::MergedPolicy {
++    let policies: Vec<Box<dyn future_chaos::Policy + Send>> = if first {
++        let delay = cfg().rpc_timeout * 4;
++        vec![Box::new(
++            future_chaos::DelayedFutureBuilder::default()
++                .delay(delay..delay + Duration::from_millis(1))
++                .build()
++                .expect("delay range supplied"),
++        )]
++    } else {
++        vec![]
++    };
++    future_chaos::MergedPolicyBuilder::default()
++        .policies(policies)
++        .strategy(future_chaos::Strategy::Combine)
++        .build()
++        .expect("all combiner fields supplied")
++}
++
++#[derive(Default)]
++struct ChaosStore {
++    inner: MemStore,
++    calls: AtomicUsize,
++}
++
++impl Store for ChaosStore {
++    async fn read(&self, key: &str) -> Result<Option<StoredRecord>, StoreError> {
++        self.inner.read(key).await
++    }
++
++    #[cfg_attr(feature = "future-chaos", future_chaos::chaos(policy = slow_first_write(n == 0)))]
++    async fn cas(&self, key: &str, expect: Option<u64>, new: StoredRecord) -> CasOutcome {
++        let n = self.calls.fetch_add(1, Ordering::SeqCst);
++        let _ = n;
++        // With the feature enabled, the await below is wrapped in the delay
++        // policy for the first call, so the driver's `rpc_timeout` cancels it
++        // and reports `Unknown`; the write never lands.
++        self.inner.cas(key, expect, new).await
++    }
++}
++
++#[tokio::test(start_paused = true)]
++async fn an_unknown_takeover_write_does_not_restart_the_wait() {
++    let store = ChaosStore::default();
++    // Someone else holds the lock, with no heartbeat coming: the record goes
++    // stale one lease after t=0.
++    store.inner.cas_now(
++        KEY,
++        None,
++        StoredRecord {
++            record: Record {
++                owner: 7,
++                fence: 3,
++                version: 3,
++                released: false,
++                writer: 0,
++            },
++            lease_ms: LEASE.as_millis() as u64,
++        },
++    );
++    let client = LockClient::new(store, cfg()).unwrap().with_tokio_clock();
++
++    // One lease plus half: enough to wait the dead holder out exactly once,
++    // not enough for the wait to be restarted.
++    let out = client.acquire(KEY, LEASE + LEASE / 2).await.unwrap();
++    let Some(lease) = out else {
++        panic!(
++            "acquire gave up: the `Unknown` takeover write restarted the wait \
++             (lease-client issue #6); the lock was acquirable one lease in"
++        );
++    };
++    assert!(lease.is_valid());
++}

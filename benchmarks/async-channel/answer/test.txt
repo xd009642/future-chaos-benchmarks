@@ -1,0 +1,2 @@
+broken: cargo test --test bounded forget_blocked_sender_loses_notification
+fixed: cargo test --test bounded forget_blocked_sender
