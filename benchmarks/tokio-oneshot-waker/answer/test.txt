@@ -1,0 +1,2 @@
+broken: cargo test -q -p tokio --features full --test sync_oneshot drops_tx_task_
+fixed: cargo test -q -p tokio --features full --test sync_oneshot drops_tx_task_

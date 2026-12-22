@@ -27,7 +27,16 @@ for suite in \
     "benchmarks/bb8/run-notify.sh --validate --runs $RUNS" \
     "benchmarks/async-channel/run.sh --validate --runs $RUNS" \
     "benchmarks/async-lock/run.sh --validate --runs $RUNS" \
-    "benchmarks/tower/run.sh --validate --runs $RUNS"
+    "benchmarks/tower/run.sh --validate --runs $RUNS" \
+    "benchmarks/tokio-stream/run.sh --validate --runs $RUNS" \
+    "benchmarks/tokio-util-cancel-token/run.sh --validate --runs $RUNS" \
+    "benchmarks/tokio-util-run-until-cancelled/run.sh --validate --runs $RUNS" \
+    "benchmarks/tokio-oneshot-waker/run.sh --validate --runs $RUNS" \
+    "benchmarks/reqwest-read-timeout/run.sh --validate --runs $RUNS" \
+    "benchmarks/reqwest-pool-idle/run.sh --validate --runs $RUNS" \
+    "benchmarks/hyper-h2-cancel/run.sh --validate --runs $RUNS" \
+    "benchmarks/actix-http-h2-timeout/run.sh --validate --runs $RUNS" \
+    "benchmarks/actix-server-shutdown/run.sh --validate --runs $RUNS"
 do
     echo "==> running: $suite"
     if $suite; then

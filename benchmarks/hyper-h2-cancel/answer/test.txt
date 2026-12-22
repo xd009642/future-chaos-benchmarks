@@ -1,0 +1,2 @@
+broken: cargo test -q --features full --test client h2_pipe_task_cancelled_on_response_future_drop
+fixed: cargo test -q --features full --test client h2_pipe_task_cancelled_on_response_future_drop

@@ -1,0 +1,2 @@
+broken: cargo test -q --test client close_connection_after_idle_timeout
+fixed: cargo test -q --test client close_connection_after_idle_timeout

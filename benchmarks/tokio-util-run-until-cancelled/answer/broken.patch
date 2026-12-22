@@ -1,0 +1,26 @@
+diff --git a/tokio-util/tests/sync_cancellation_token.rs b/tokio-util/tests/sync_cancellation_token.rs
+index 9332a8f..9958901 100644
+--- a/tokio-util/tests/sync_cancellation_token.rs
++++ b/tokio-util/tests/sync_cancellation_token.rs
+@@ -492,6 +492,21 @@ fn run_until_cancelled_test() {
+             fut.as_mut().poll(&mut Context::from_waker(&waker))
+         );
+     }
++
++    // Do not poll the future when token is already cancelled.
++    {
++        let token = CancellationToken::new();
++
++        let fut = token.run_until_cancelled(async { panic!("fut polled after cancellation") });
++        pin!(fut);
++
++        token.cancel();
++
++        assert_eq!(
++            Poll::Ready(None),
++            fut.as_mut().poll(&mut Context::from_waker(&waker))
++        );
++    }
+ }
+ 
+ #[test]

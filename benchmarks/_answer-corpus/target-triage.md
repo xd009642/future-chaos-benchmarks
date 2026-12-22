@@ -190,17 +190,21 @@ history.
 That would grow the real-world corpus from 13 to roughly 22 cases, with good
 coverage of tokio primitives, HTTP clients, and servers.
 
-## Next step for each
+## Implementation status
 
-For each shortlisted commit:
+All of the recommended cases above have been implemented and validated:
 
-1. Create broken/fixed worktrees in `../async-bug-zoo/<project>-benchmark/`.
-2. Backport the upstream regression test to the broken worktree and confirm
-   it fails there.
-3. Decide if the case is deterministic or needs `future-chaos` instrumentation.
-   - T.1, T.2, T.3, T.4, R.1, R.2, AW.1, AN.1 are deterministic.
-   - H.1 might benefit from `ExtraYields` on the response-future drop boundary
-     to make the race more reliable, but the upstream test already reproduces
-     deterministically.
-4. Write `benchmarks/<project>/<case>/run.sh` following the existing
-   `--scaffold` / `--validate` / `--agent-test` pattern.
+| Case | Runner | Status |
+|---|---|---|
+| T.1 tokio-stream timer leak | `benchmarks/tokio-stream/run.sh` | validated |
+| T.2 tokio-util cancel-token deadlock | `benchmarks/tokio-util-cancel-token/run.sh` | validated |
+| T.3 tokio-util run-until-cancelled | `benchmarks/tokio-util-run-until-cancelled/run.sh` | validated |
+| T.4 tokio oneshot waker leak | `benchmarks/tokio-oneshot-waker/run.sh` | validated |
+| R.1 reqwest read-timeout pause | `benchmarks/reqwest-read-timeout/run.sh` | validated |
+| R.2 reqwest pool idle cleanup | `benchmarks/reqwest-pool-idle/run.sh` | validated |
+| H.1 hyper h2 cancel | `benchmarks/hyper-h2-cancel/run.sh` | validated |
+| AW.1 actix-http h2 timeout | `benchmarks/actix-http-h2-timeout/run.sh` | validated |
+| AN.1 actix-server shutdown wake | `benchmarks/actix-server-shutdown/run.sh` | validated |
+
+The real-world corpus now covers tokio primitives, HTTP clients, and servers
+in addition to the original lease-client / ecosystem cases.

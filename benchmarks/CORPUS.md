@@ -40,6 +40,15 @@ skill itself cannot be poisoned with commit SHAs or answer patches.
 | C.1 | async-channel | I | `0a53108` → `736bc72` | fixed | `forget_blocked_sender` / `forget_blocked_receiver` |
 | D.1 | async-lock | C/F | `0b71083` → `90b1a30` | fixed | `cancellation` |
 | E.1 | tower | S/C | `22b6fc7` → `edd922d` | fixed | `cancelation_observed` |
+| G.1 | tokio-stream | T/C | `c0187b1` → `7450325` | fixed | `drained_remainder_cancels_timeout` |
+| G.2 | tokio-util | I | `8667843` → `11d1ca0` | fixed | `cancel_descendant_waker_can_access_ancestor` |
+| G.3 | tokio | L | `1f8d97c` → `e4a0871` | fixed | `drops_tx_task_on_sender_drop` / `drops_tx_task_on_send` |
+| G.4 | tokio-util | C | `0a3fe46` → `6d868d9` | fixed | extension of `run_until_cancelled_test` |
+| H.1 | reqwest | T | `8e1c806` → `9fec3d4` | fixed | `read_timeout_ignores_time_between_reads` |
+| H.2 | reqwest | C/L | `d85f44b` → `baf9712` | fixed | `close_connection_after_idle_timeout` |
+| I.1 | hyper | C | `7211ec2` → `5b17a69` | fixed | `h2_pipe_task_cancelled_on_response_future_drop` |
+| J.1 | actix-web | T | `a2511fe` → `0837ff2` | fixed | `h2_first_request_head_timeout` |
+| K.1 | actix-net | I/C | `fbb4213` → `84a7b2d` | fixed | `graceful_shutdown_completes_when_last_connection_closes` |
 | F.1 | flume | C/I | `ad3f450` → `5a17b3b` | fixed | **none added** (fix references issue #120) |
 
 ## A note on benchmark tests vs. upstream regression tests
@@ -707,13 +716,450 @@ related paths but not the specific race from issue #120.
 
 ---
 
+## G. tokio / tokio-util / tokio-stream
+
+Project: `tokio-rs/tokio`
+
+### G.1 tokio-stream — `ChunksTimeout::into_remainder` left the timer armed
+
+- **Fix commit:** `7450325`
+  (`stream: cancel the timeout when draining a chunk's remainder`).
+- **Bug class:** T/C — missing timer cancellation after a consumer takes the
+  buffered remainder.
+
+#### Benchmark test
+
+`tokio-stream/tests/chunks_timeout.rs`:
+
+```rust
+#[tokio::test(start_paused = true)]
+async fn drained_remainder_cancels_timeout() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let chunks = stream::wrappers::UnboundedReceiverStream::new(rx)
+        .chunks_timeout(2, Duration::from_secs(2));
+    let mut chunks = task::spawn(chunks);
+
+    tx.send(1).unwrap();
+    assert_pending!(chunks.poll_next());
+    assert_eq!(chunks.enter(|_, stream| stream.into_remainder()), vec![1]);
+
+    time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !chunks.is_woken(),
+        "drained chunk left its timer registered"
+    );
+
+    tx.send(2).unwrap();
+    assert_pending!(chunks.poll_next());
+    time::sleep(Duration::from_secs(3)).await;
+    tokio_test::assert_ready_eq!(chunks.poll_next(), Some(vec![2]));
+}
+```
+
+#### Upstream regression test
+
+Same test, added by `7450325`.
+
+---
+
+### G.2 tokio-util — `CancellationToken` descendant waker could deadlock on ancestor lock
+
+- **Fix commit:** `11d1ca0`
+  (`sync: notify CancellationToken descendants after releasing locks`).
+- **Bug class:** I — reentrant waker deadlock.
+
+#### Benchmark test
+
+`tokio-util/tests/sync_cancellation_token.rs`:
+
+```rust
+#[test]
+fn cancel_descendant_waker_can_access_ancestor() {
+    struct ReenterLockOnWake {
+        token: CancellationToken,
+        woken: AtomicBool,
+    }
+
+    impl Wake for ReenterLockOnWake {
+        fn wake(self: Arc<Self>) {
+            assert!(self.token.child_token().is_cancelled());
+            self.woken.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let root = CancellationToken::new();
+    let child = root.child_token();
+
+    let fut = child.cancelled();
+    pin!(fut);
+
+    let state = Arc::new(ReenterLockOnWake {
+        token: root.clone(),
+        woken: AtomicBool::new(false),
+    });
+    let waker = Waker::from(state.clone());
+    assert_eq!(
+        Poll::Pending,
+        fut.as_mut().poll(&mut Context::from_waker(&waker))
+    );
+    drop(waker);
+
+    root.cancel();
+    assert!(state.woken.load(Ordering::SeqCst));
+}
+```
+
+On the broken revision this test deadlocks, so the runner kills it after a
+short timeout.
+
+#### Upstream regression test
+
+Same test, added by `11d1ca0`.
+
+---
+
+### G.3 tokio — `oneshot::Sender::closed` leaked the sender waker
+
+- **Fix commit:** `e4a0871`
+  (`sync: drop oneshot sender waker on send or drop`).
+- **Bug class:** L — resource leak in an async primitive.
+
+#### Benchmark test
+
+`tokio/tests/sync_oneshot.rs`:
+
+```rust
+#[test]
+fn drops_tx_task_on_sender_drop() {
+    let (mut tx, rx) = oneshot::channel::<i32>();
+    let mut tx_task = task::spawn(());
+
+    assert_pending!(tx_task.enter(|cx, _| tx.poll_closed(cx)));
+    assert_eq!(2, tx_task.waker_ref_count());
+
+    drop(tx);
+    assert_eq!(1, tx_task.waker_ref_count());
+    drop(rx);
+}
+
+#[test]
+fn drops_tx_task_on_send() {
+    let (mut tx, mut rx) = oneshot::channel::<i32>();
+    let mut tx_task = task::spawn(());
+
+    assert_pending!(tx_task.enter(|cx, _| tx.poll_closed(cx)));
+    assert_eq!(2, tx_task.waker_ref_count());
+
+    assert_ok!(tx.send(1));
+    assert_eq!(1, tx_task.waker_ref_count());
+    assert_eq!(Ok(1), rx.try_recv());
+}
+```
+
+#### Upstream regression test
+
+Same tests, added by `e4a0871`.
+
+---
+
+### G.4 tokio-util — `run_until_cancelled` polled the future after cancellation
+
+- **Fix commit:** `6d868d9`
+  (`sync: fix CancellationToken failing to cancel the ready futures`).
+- **Bug class:** C — cancellation not respected for already-ready futures.
+
+#### Benchmark test
+
+`tokio-util/tests/sync_cancellation_token.rs`:
+
+```rust
+fn run_until_cancelled_test() {
+    // ... existing assertions ...
+
+    // Do not poll the future when token is already cancelled.
+    {
+        let token = CancellationToken::new();
+
+        let fut = token.run_until_cancelled(async { panic!("fut polled after cancellation") });
+        pin!(fut);
+
+        token.cancel();
+
+        assert_eq!(
+            Poll::Ready(None),
+            fut.as_mut().poll(&mut Context::from_waker(&waker))
+        );
+    }
+}
+```
+
+On the broken revision the inner future panics because it is polled even
+though the token is already cancelled.
+
+#### Upstream regression test
+
+Same test extension, added by `6d868d9`.
+
+---
+
+## H. reqwest
+
+Project: `seanmonstar/reqwest`
+
+### H.1 `read_timeout` counted idle time between body chunks
+
+- **Fix commit:** `9fec3d4`
+  (`fix(body): start read_timeout timer when polling next frame`).
+- **Bug class:** T — wrong timeout interval reset.
+
+#### Benchmark test
+
+`tests/timeouts.rs`:
+
+```rust
+#[tokio::test]
+async fn read_timeout_ignores_time_between_reads() {
+    let server = server::http(move |_req| async { http::Response::new("Hello".into()) });
+
+    let client = reqwest::Client::builder()
+        .read_timeout(Duration::from_millis(100))
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    let url = format!("http://{}/pause", server.addr());
+    let mut res = client.get(&url).send().await.expect("Failed to get");
+    assert_eq!(res.chunk().await.unwrap().unwrap(), "Hello");
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(res.chunk().await.expect("read after pause").is_none());
+}
+```
+
+On the broken revision the second `chunk()` call times out because the 300 ms
+pause was charged to the next read.
+
+#### Upstream regression test
+
+Same test, added by `9fec3d4`.
+
+---
+
+### H.2 Pool idle cleanup task was never enabled
+
+- **Fix commit:** `baf9712`
+  (`fix: pass pool_timer to hyper_util to enable the idle cleanup task`).
+- **Bug class:** C/L — connection leak because the cleanup timer did not run.
+
+#### Benchmark test
+
+`tests/client.rs`:
+
+```rust
+#[tokio::test]
+async fn close_connection_after_idle_timeout() {
+    let mut server = server::http(move |_| async move { http::Response::default() });
+
+    let client = reqwest::Client::builder()
+        .pool_idle_timeout(std::time::Duration::from_secs(1))
+        .build()
+        .unwrap();
+
+    let url = format!("http://{}", server.addr());
+
+    client.get(&url).send().await.unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+    assert!(server
+        .events()
+        .iter()
+        .any(|e| matches!(e, server::Event::ConnectionClosed)));
+}
+```
+
+#### Upstream regression test
+
+Same test, added by `baf9712`.
+
+---
+
+## I. hyper
+
+Project: `hyperium/hyper`
+
+### I.1 H/2 pipe task not cancelled when response future is dropped
+
+- **Fix commit:** `5b17a69`
+  (`fix(http2): cancel sending client request body on response future drop`).
+- **Bug class:** C — cancellation not propagated to the body-sending task.
+
+#### Benchmark test
+
+`tests/client.rs`:
+
+```rust
+#[tokio::test]
+async fn h2_pipe_task_cancelled_on_response_future_drop() {
+    let (client_io, server_io, _) = setup_duplex_test_server();
+    let (rst_tx, rst_rx) = oneshot::channel::<bool>();
+
+    tokio::spawn(async move {
+        let mut builder = h2::server::Builder::new();
+        builder.initial_window_size(0);
+        let mut h2 = builder.handshake::<_, Bytes>(server_io).await.unwrap();
+        let (req, _respond) = h2.accept().await.unwrap().unwrap();
+        tokio::spawn(async move {
+            let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+        });
+
+        let mut body = req.into_body();
+        let got_rst = tokio::time::timeout(Duration::from_secs(2), body.data())
+            .await
+            .map_or(false, |frame| matches!(frame, Some(Err(_)) | None));
+        let _ = rst_tx.send(got_rst);
+    });
+
+    let io = TokioIo::new(client_io);
+    let (mut client, conn) = conn::http2::Builder::new(TokioExecutor)
+        .handshake(io)
+        .await
+        .expect("http handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let req = Request::post("http://localhost/")
+        .body(Full::new(Bytes::from(vec![b'x'; 50])))
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_millis(5), client.send_request(req)).await;
+    assert!(res.is_err(), "should timeout waiting for response");
+
+    let got_rst = rst_rx.await.expect("server task should complete");
+    assert!(got_rst, "server should receive RST_STREAM");
+}
+```
+
+#### Upstream regression test
+
+Same test, added by `5b17a69`.
+
+---
+
+## J. actix-web
+
+Project: `actix/actix-web`
+
+### J.1 H/2 first-request-head timeout missing
+
+- **Fix commit:** `0837ff2`
+  (`fix(http): enforce timeout before first h2 request head`).
+- **Bug class:** T — missing timeout on the first incoming request head.
+
+#### Benchmark test
+
+`actix-http/tests/test_h2_timer.rs`:
+
+```rust
+#[tokio::test(flavor = "local")]
+async fn h2_first_request_head_timeout() {
+    use actix_http::error::DispatchError;
+    use actix_service::{Service, ServiceFactory};
+    use tokio_util::future::FutureExt as _;
+
+    let service = HttpService::build()
+        .client_request_timeout(Duration::from_secs(1))
+        .h2(|_| async { Ok::<_, Error>(Response::ok()) })
+        .new_service(())
+        .await
+        .unwrap();
+
+    let (client, server) = tokio::io::duplex(4096);
+    let server = actix_rt::spawn(service.call((server, None)));
+
+    let (_requests, mut connection) = h2::client::handshake(client).await.unwrap();
+    let mut ping = connection.ping_pong().unwrap();
+    actix_rt::spawn(connection);
+    ping.ping(h2::Ping::opaque()).await.unwrap();
+
+    let result = server
+        .timeout(Duration::from_secs(3))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(matches!(result, Err(DispatchError::SlowRequestTimeout)));
+}
+```
+
+On the broken revision the server task never returns within 3 s, so the test
+fails on the outer timeout.
+
+#### Upstream regression test
+
+Same test, added by `0837ff2`.
+
+---
+
+## K. actix-net
+
+Project: `actix/actix-net`
+
+### K.1 Graceful shutdown not woken when the last connection closes
+
+- **Fix commit:** `84a7b2d`
+  (`fix(actix-server): wake graceful shutdown when connections close`).
+- **Bug class:** I/C — missing wake-up on connection close.
+
+#### Benchmark test
+
+`actix-server/tests/server.rs`:
+
+```rust
+#[tokio::test]
+async fn graceful_shutdown_completes_when_last_connection_closes() {
+    let (mut server, addr, first) = server_with_active_connection(60).await;
+    let last = connect_and_wait_for_service(addr).await;
+
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    let mut completion = Box::pin(server.handle().stop(true));
+    assert_pending!(server.poll_unpin(&mut cx));
+
+    drop(first);
+    assert!((&mut server)
+        .timeout(Duration::from_millis(100))
+        .await
+        .is_err());
+
+    drop(last);
+
+    server
+        .timeout(Duration::from_millis(500))
+        .await
+        .expect("Shutdown should finish without waiting for the next one-second check")
+        .unwrap();
+    assert_ready!(completion.poll_unpin(&mut cx));
+}
+```
+
+The patch also refactors the test helper `server_with_active_connection` so
+that it returns the active `TcpStream`.
+
+#### Upstream regression test
+
+Same test, added by `84a7b2d`.
+
+---
+
 # Lessons learned
 
-1. **Deterministic cancellation-leak bugs are common.** bb8, async-channel,
-   async-lock, and several lease-client cases reproduce without any
-   scheduling perturbation.
-2. **Scheduling-sensitive bugs need help.** Dead-lease, early-giveup, and
-   tower ready-cache only fail when the runtime is perturbed (`ExtraYields`).
+1. **Deterministic cancellation-leak, timeout, and waker-leak bugs are very
+   common.** Most of the new tokio, reqwest, hyper, and actix cases
+   reproduce without any scheduling perturbation.
+2. **Future-chaos extends coverage.** Dead-lease, early-giveup, and tower
+   ready-cache only fail when `ExtraYields` creates the starvation gap.
 3. **Chaos can mask as well as expose.** lease-client issue #5 fails
    without chaos and can be hidden by extra yields; scoring must allow a
    "detected but chaos masks" category.

@@ -1,0 +1,2 @@
+broken: cargo test -q -p tokio-util --test sync_cancellation_token cancel_descendant_waker_can_access_ancestor
+fixed: cargo test -q -p tokio-util --test sync_cancellation_token cancel_descendant_waker_can_access_ancestor

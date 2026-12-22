@@ -1,0 +1,2 @@
+broken: cargo test -q -p tokio-util --test sync_cancellation_token run_until_cancelled_test
+fixed: cargo test -q -p tokio-util --test sync_cancellation_token run_until_cancelled_test

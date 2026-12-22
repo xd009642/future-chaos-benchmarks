@@ -40,6 +40,15 @@ Key take-aways:
 | async-channel forget-blocked | async-channel | `0a53108` → `736bc72` | I. Lost notification on cancelled waiter | deterministic |
 | async-lock upgrade-drop | async-lock | `0b71083` → `90b1a30` | C/E. Hanging release / cancellation leak | deterministic |
 | tower ready-cache | tower | `22b6fc7` → `edd922d` | cooperative-scheduling missed cancellation | `ExtraYields` |
+| tokio-stream timer leak | tokio | `c0187b1` → `7450325` | timer not cancelled on `into_remainder` | deterministic |
+| tokio-util cancel-token deadlock | tokio-util | `8667843` → `11d1ca0` | reentrant waker deadlock | deterministic |
+| tokio oneshot waker leak | tokio | `1f8d97c` → `e4a0871` | sender `closed()` waker leak | deterministic |
+| tokio-util run-until-cancelled | tokio-util | `0a3fe46` → `6d868d9` | `run_until_cancelled` polls after cancellation | deterministic |
+| reqwest read-timeout pause | reqwest | `8e1c806` → `9fec3d4` | `read_timeout` counts idle between reads | deterministic |
+| reqwest pool idle cleanup | reqwest | `d85f44b` → `baf9712` | pool idle cleanup timer not enabled | deterministic |
+| hyper h2 cancel | hyper | `7211ec2` → `5b17a69` | H/2 pipe task not cancelled on response drop | deterministic |
+| actix-http h2 timeout | actix-web | `a2511fe` → `0837ff2` | missing timeout before first H/2 head | deterministic |
+| actix-server shutdown wake | actix-net | `fbb4213` → `84a7b2d` | graceful shutdown not woken on last close | deterministic |
 
 ### bb8 connection-leak (`./benchmarks/bb8/run.sh --validate --runs 2`)
 
@@ -70,6 +79,60 @@ Key take-aways:
 | Case | Broken | Fixed | Result |
 |---|---|---|---|
 | dropping an upgrade future hangs `write()` | `0b71083` | `90b1a30` | broken **2/2**, fixed **0/2** |
+
+### tokio-stream timer leak (`./benchmarks/tokio-stream/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| `into_remainder` leaves timer armed | `c0187b1` | `7450325` | broken **1/1**, fixed **0/1** |
+
+### tokio-util cancel-token deadlock (`./benchmarks/tokio-util-cancel-token/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| descendant waker deadlocks on ancestor lock | `8667843` | `11d1ca0` | broken **1/1** (timed out), fixed **0/1** |
+
+### tokio oneshot waker leak (`./benchmarks/tokio-oneshot-waker/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| `Sender::closed` waker not dropped on send/drop | `1f8d97c` | `e4a0871` | broken **1/1**, fixed **0/1** |
+
+### tokio-util run-until-cancelled (`./benchmarks/tokio-util-run-until-cancelled/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| `run_until_cancelled` polls inner future after token cancelled | `0a3fe46` | `6d868d9` | broken **1/1**, fixed **0/1** |
+
+### reqwest read-timeout pause (`./benchmarks/reqwest-read-timeout/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| idle time between body chunks counts against next read | `8e1c806` | `9fec3d4` | broken **1/1**, fixed **0/1** |
+
+### reqwest pool idle cleanup (`./benchmarks/reqwest-pool-idle/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| idle connection never closed because cleanup timer missing | `d85f44b` | `baf9712` | broken **1/1**, fixed **0/1** |
+
+### hyper h2 cancel (`./benchmarks/hyper-h2-cancel/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| response future drop does not reset H/2 stream | `7211ec2` | `5b17a69` | broken **1/1**, fixed **0/1** |
+
+### actix-http h2 timeout (`./benchmarks/actix-http-h2-timeout/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| no timeout before first H/2 request head | `a2511fe` | `0837ff2` | broken **1/1**, fixed **0/1** |
+
+### actix-server shutdown wake (`./benchmarks/actix-server-shutdown/run.sh --validate --runs 1`)
+
+| Case | Broken | Fixed | Result |
+|---|---|---|---|
+| graceful shutdown waits for poll interval after last close | `fbb4213` | `84a7b2d` | broken **1/1**, fixed **0/1** |
 
 ## Agent benchmark run
 

@@ -25,6 +25,15 @@ skill should not read it.
 | `async-channel` | async-channel | dropped blocked waiter loses notification | `./benchmarks/async-channel/run.sh --validate --runs 10` |
 | `async-lock` | async-lock | dropping RwLock upgrade future hangs writers | `./benchmarks/async-lock/run.sh --validate --runs 10` |
 | `tower` | tower | ready-cache cancellation lost under cooperative scheduling | `./benchmarks/tower/run.sh --validate --runs 10` |
+| `tokio-stream` | tokio | `ChunksTimeout` timer not cancelled on `into_remainder` | `./benchmarks/tokio-stream/run.sh --validate --runs 10` |
+| `tokio-util-cancel-token` | tokio-util | `CancellationToken` reentrant waker deadlock | `./benchmarks/tokio-util-cancel-token/run.sh --validate --runs 10` |
+| `tokio-util-run-until-cancelled` | tokio-util | `run_until_cancelled` polls after cancellation | `./benchmarks/tokio-util-run-until-cancelled/run.sh --validate --runs 10` |
+| `tokio-oneshot-waker` | tokio | oneshot `Sender::closed` waker leak | `./benchmarks/tokio-oneshot-waker/run.sh --validate --runs 10` |
+| `reqwest-read-timeout` | reqwest | `read_timeout` counts pause between reads | `./benchmarks/reqwest-read-timeout/run.sh --validate --runs 10` |
+| `reqwest-pool-idle` | reqwest | pool idle cleanup task never enabled | `./benchmarks/reqwest-pool-idle/run.sh --validate --runs 10` |
+| `hyper-h2-cancel` | hyper | H/2 pipe task not cancelled on response future drop | `./benchmarks/hyper-h2-cancel/run.sh --validate --runs 10` |
+| `actix-http-h2-timeout` | actix-web | H/2 first-request-head timeout missing | `./benchmarks/actix-http-h2-timeout/run.sh --validate --runs 10` |
+| `actix-server-shutdown` | actix-net | graceful shutdown not woken when last connection closes | `./benchmarks/actix-server-shutdown/run.sh --validate --runs 10` |
 | `flume` | flume | async disconnect race (scaffold only) | `./benchmarks/flume/run.sh --scaffold` |
 
 ## Results
